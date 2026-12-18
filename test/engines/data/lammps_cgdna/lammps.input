@@ -1,0 +1,58 @@
+# ---- LAMMPS CG-DNA input for the infRETIS lammps_cgdna engine ----
+# oxDNA2, sequence dependent; same model as the oxDNA package (verified term by term).
+# Experimental conditions (stopped flow), as in ../../equil_1us/lammps.input:
+#   25 C       kT = 0.0993833 = 298.15 K / 3000, set as temperature in infretis0.toml
+#   1 M NaCl   Debye-Hueckel salt below (10 mM Tris adds ~5 mM ionic strength, ignored)
+#   box        20 sigma = 17.0 nm as in run0, i.e. 336 uM of each strand instead of the
+#              experimental ~1 uM (set in lammps.data/init.lammpstrj)
+# Changed from the run0 template (310.15 K, 0.5 M): salt and
+# damp 24 -> 25, which keeps D = kT*damp = 2.48 (oxDNA diff_coeff ~ 2.5).
+# The engine fills in the variables below and checks the mandatory lines
+# (dump columns, thermo, integrator, ...).
+units lj
+# ---- set by infRETIS for every path segment ----
+variable subcycles index infretis_subcycles
+variable timestep index infretis_timestep
+variable nsteps index infretis_nsteps
+variable initconf index infretis_initconf
+variable name index infretis_name
+variable temperature index infretis_temperature
+variable seed index infretis_seed
+# ---- system: rigid nucleotides (ellipsoids) with oxDNA bookkeeping ----
+dimension 3
+newton on
+boundary p p p
+atom_style hybrid bond ellipsoid oxdna
+atom_modify sort 0 1.0
+read_data ${initconf}   # data file written by the engine (topology + state)
+neighbor 2.0 bin
+neigh_modify every 1 delay 0 check yes
+set atom * mass 1.0     # mass = moment of inertia = 1 as in oxDNA (see density/shape in lammps.data)
+# ---- oxDNA2 force field ----
+bond_style oxdna2/fene
+bond_coeff * 2.0 0.25 0.7564
+special_bonds lj 0 1 1
+pair_style hybrid/overlay oxdna2/excv oxdna2/stk oxdna2/hbond oxdna2/xstk oxdna2/coaxstk oxdna2/dh
+pair_coeff * * oxdna2/excv    2.0 0.7 0.675 2.0 0.515 0.5 2.0 0.33 0.32
+pair_coeff * * oxdna2/stk     seqdep ${temperature} 1.3523 2.6717 6.0 0.4 0.9 0.32 0.75 1.3 0 0.8 0.9 0 0.95 0.9 0 0.95 2.0 0.65 2.0 0.65
+pair_coeff * * oxdna2/hbond   seqdep 0.0 8.0 0.4 0.75 0.34 0.7 1.5 0 0.7 1.5 0 0.7 1.5 0 0.7 0.46 3.141592653589793 0.7 4.0 1.5707963267948966 0.45 4.0 1.5707963267948966 0.45
+pair_coeff 1 4 oxdna2/hbond   seqdep 1.0678 8.0 0.4 0.75 0.34 0.7 1.5 0 0.7 1.5 0 0.7 1.5 0 0.7 0.46 3.141592653589793 0.7 4.0 1.5707963267948966 0.45 4.0 1.5707963267948966 0.45
+pair_coeff 2 3 oxdna2/hbond   seqdep 1.0678 8.0 0.4 0.75 0.34 0.7 1.5 0 0.7 1.5 0 0.7 1.5 0 0.7 0.46 3.141592653589793 0.7 4.0 1.5707963267948966 0.45 4.0 1.5707963267948966 0.45
+pair_coeff * * oxdna2/xstk    47.5 0.575 0.675 0.495 0.655 2.25 0.791592653589793 0.58 1.7 1.0 0.68 1.7 1.0 0.68 1.5 0 0.65 1.7 0.875 0.68 1.7 0.875 0.68
+pair_coeff * * oxdna2/coaxstk 58.5 0.4 0.6 0.22 0.58 2.0 2.891592653589793 0.65 1.3 0 0.8 0.9 0 0.95 0.9 0 0.95 40.0 3.116592653589793
+# stacking and Debye-Huckel use ${temperature}; 1.0 M salt; half charges at strand ends as in oxDNA2
+pair_coeff * * oxdna2/dh      ${temperature} 1.0 0.815 half_charged_ends yes
+comm_modify cutoff 3.8
+# ---- output read by the engine: one frame every subcycles steps, full precision ----
+compute q all property/atom quatw quati quatj quatk
+dump 1 all custom ${subcycles} ${name}.lammpstrj id type x y z ix iy iz vx vy vz c_q[1] c_q[2] c_q[3] c_q[4] angmomx angmomy angmomz
+dump_modify 1 sort id format float %.15g
+# potential energy per frame (kinetic energy is computed by the engine incl. rotation)
+thermo ${subcycles}
+thermo_style custom step ke pe etotal temp
+thermo_modify norm no flush yes
+timestep ${timestep}
+# ---- integrator: Langevin (symmetric BAOAB, Davidchack et al.); damp 25 at 25 C ~ oxDNA diff_coeff 2.5 ----
+# alternative: fix 1 all nve/dot  (NVE, exactly time reversible)
+fix 1 all nve/dotc/langevin ${temperature} ${temperature} 25.0 ${seed} angmom 10
+run ${nsteps}

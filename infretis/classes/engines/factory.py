@@ -58,9 +58,17 @@ def create_engine(
     if importlib.util.find_spec("turtlemd") is not None:
         engine_map["turtlemd"] = {"class": TurtleMDEngine}
 
-    if settings[eng_key]["class"].lower() not in engine_map:
-        return create_external(settings[eng_key], "engine", [])
-    engine = generic_factory(settings[eng_key], engine_map, name="engine")
+    eng_settings = dict(settings[eng_key])
+    # Engines that write extra files per trajectory (e.g. the .npz archive
+    # of lammps_cgdna) need to know which extensions infretis keeps with a
+    # stored path. Only engines whose __init__ takes this argument get it.
+    eng_settings.setdefault(
+        "keep_traj_fnames",
+        settings.get("output", {}).get("keep_traj_fnames", []),
+    )
+    if eng_settings["class"].lower() not in engine_map:
+        return create_external(eng_settings, "engine", [])
+    engine = generic_factory(eng_settings, engine_map, name="engine")
     return engine
 
 

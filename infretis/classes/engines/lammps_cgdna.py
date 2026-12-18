@@ -25,10 +25,32 @@ Nose-Hoover nvt/npt/nph, temp/*, press/*, ...) are rejected.
 Only ``units lj`` is supported; ``temperature`` is in LAMMPS lj units.
 The input must flush the thermo output (``thermo_modify ... flush yes``),
 because LAMMPS is stopped as soon as a path ends.
+
+Compact .npz archive (on when ".npz" is in ``keep_traj_fnames`` of [output]):
+    Shooting needs the full .lammpstrj, but analysis does not. The engine
+    then also writes ``<segment>.npz`` next to every
+    ``<segment>.lammpstrj``, with the same data: the same frames in the same
+    order (also those written after the path end; a partly written last
+    frame is left out) and the same columns, as compressed numpy arrays.
+    Per-atom floats are float32; ids, types, image flags, box bounds and
+    time steps are exact. Frame k of the archive is frame k of the dump, so
+    the traj.txt rows (and with them the order.txt rows) of a path map
+    directly onto it (``load_path_npz``, ``npz_frame``).
+    The same ``keep_traj_fnames`` setting makes infretis move the archive
+    together with the trajectory of an accepted path, and ``delete_old``
+    removes only the .lammpstrj files of replaced paths, so the archive of
+    every accepted path is kept. Archives of rejected trial paths
+    are removed with the other files of the worker directory (clean_up).
+    Not compatible with ``delete_old_all`` (the accepted/ folder would not be
+    empty).
+    While a segment runs, its frames are appended to spool files
+    ``<segment>.npzspool.<array>`` in the worker directory, not kept in
+    memory; writing the archive removes them (CGDNANpzWriter).
 """
 
 from __future__ import annotations
 
+import io
 import logging
 import os
 import re
@@ -237,6 +259,7 @@ class CGDNAFrameReader:
         self.filename = filename
         self.n_atoms = n_atoms
         self.offset = 0
+        self.timesteps: List[int] = []  # TIMESTEP of every frame read
 
     def read_new(self) -> List[Tuple[np.ndarray, np.ndarray]]:
         """Return frames completed since the last call."""
@@ -252,8 +275,202 @@ class CGDNAFrameReader:
                 if not all(line.endswith("\n") for line in lines):
                     break
                 frames.append(parse_frame(lines, self.n_atoms))
+                self.timesteps.append(int(lines[1]))
                 self.offset = fin.tell()
         return frames
+
+
+NPZ_FORMAT = "infretis-lammps_cgdna-npz-2"
+
+
+# per-atom arrays of the archive: name, dtype, columns of the dump rows
+NPZ_ATOM_ARRAYS = (
+    ("x", np.float32, slice(2, 5)),
+    ("image", np.int32, slice(5, 8)),
+    ("v", np.float32, slice(8, 11)),
+    ("quat", np.float32, slice(11, 15)),
+    ("angmom", np.float32, slice(15, 18)),
+)
+
+
+class CGDNANpzWriter:
+    """Collect the frames of one trajectory segment and write them as .npz.
+
+    The archive holds the same data as the .lammpstrj: the same frames in
+    the same order (frame k of the archive is frame k of the dump, as used
+    in traj.txt) and the same columns. Only the format differs: compressed
+    numpy arrays, per-atom floats in float32, while ids, types, image
+    flags, box bounds and time steps are stored exactly.
+
+    Memory: the frames are not kept as numpy objects. Each array of the
+    archive grows as raw bytes, in a memory buffer or, with ``spool`` (a
+    file name prefix; the engine uses one in the worker directory), in the
+    files ``<spool>.<array>`` on disk. ``write`` streams these into the
+    archive, from the spool files through memory maps, so a segment of any
+    length needs only a few MB of memory. ``write`` and ``discard`` remove
+    the spool files.
+    """
+
+    def __init__(self, spool: Union[str, Path, None] = None):
+        """Start without frames."""
+        self._spool = None if spool is None else str(spool)
+        self._n = 0
+        self._ids = None
+        self._bounds_shape = None
+        self._sinks: Dict[str, Any] = {}
+
+    def __len__(self) -> int:
+        """Number of frames added."""
+        return self._n
+
+    def _open(self, key: str):
+        """The byte sink of one array of the archive."""
+        if self._spool is None:
+            return io.BytesIO()
+        return open(f"{self._spool}.{key}", "wb", buffering=1 << 20)
+
+    def add(self, timestep: int, bounds: np.ndarray, data: np.ndarray) -> None:
+        """Add the next frame (``data``: (N, 18) dump rows sorted by id)."""
+        ids = data[:, :2].astype(np.int64)
+        bounds = np.array(bounds, dtype=np.float64)
+        if self._ids is None:
+            self._ids = ids
+            self._bounds_shape = bounds.shape
+            for key in ("timestep", "box_bounds",
+                        *(k for k, _, _ in NPZ_ATOM_ARRAYS)):
+                self._sinks[key] = self._open(key)
+        elif not np.array_equal(ids, self._ids):
+            raise ValueError("Atom ids or types differ between frames")
+        elif bounds.shape != self._bounds_shape:
+            raise ValueError("Box bounds differ in shape between frames")
+        sinks = self._sinks
+        sinks["timestep"].write(np.int64(timestep).tobytes())
+        sinks["box_bounds"].write(bounds.tobytes())
+        for key, dtype, cols in NPZ_ATOM_ARRAYS:
+            sinks[key].write(data[:, cols].astype(dtype).tobytes())
+        self._n += 1
+
+    def _array(self, key: str, dtype, shape: Tuple[int, ...]) -> np.ndarray:
+        """The full array ``key``, without copying it into memory."""
+        sink = self._sinks[key]
+        if self._spool is None:
+            return np.frombuffer(sink.getbuffer(), dtype=dtype).reshape(shape)
+        sink.close()
+        return np.memmap(f"{self._spool}.{key}", dtype=dtype, mode="r",
+                         shape=shape)
+
+    def write(self, filename: Union[str, Path]) -> bool:
+        """Write the archive; return False if no frame was added."""
+        if not self._n:
+            self.discard()
+            return False
+        n, n_atoms = self._n, len(self._ids)
+        try:
+            arrays = {
+                "format": np.array(NPZ_FORMAT),
+                "columns": np.array(DUMP_COLUMNS),
+                "timestep": self._array("timestep", np.int64, (n,)),
+                "box_bounds": self._array("box_bounds", np.float64,
+                                          (n, *self._bounds_shape)),
+                "id": self._ids[:, 0],
+                "type": self._ids[:, 1],
+            }
+            for key, dtype, cols in NPZ_ATOM_ARRAYS:
+                width = cols.stop - cols.start
+                arrays[key] = self._array(key, dtype, (n, n_atoms, width))
+            # write under another name first: an interrupted write must not
+            # leave a broken archive that looks complete
+            part = f"{filename}.part"
+            with open(part, "wb") as fout:
+                np.savez_compressed(fout, **arrays)
+            os.replace(part, filename)
+            del arrays  # release the buffers and memory maps
+        finally:
+            self.discard()
+        return True
+
+    def discard(self) -> None:
+        """Drop the collected frames and remove the spool files."""
+        for key, sink in self._sinks.items():
+            sink.close()
+            if self._spool is not None:
+                try:
+                    os.remove(f"{self._spool}.{key}")
+                except FileNotFoundError:
+                    pass
+        self._sinks = {}
+        self._n = 0
+        self._ids = None
+        self._bounds_shape = None
+
+
+def read_npz_archive(filename: Union[str, Path]) -> Dict[str, np.ndarray]:
+    """Read a segment archive written by ``CGDNANpzWriter``."""
+    with np.load(filename, allow_pickle=False) as npz:
+        out = {key: npz[key] for key in npz.files}
+    if str(out.get("format")) != NPZ_FORMAT:
+        raise ValueError(f"{filename} is not a {NPZ_FORMAT} archive")
+    return out
+
+
+def npz_frame(
+    archive: Dict[str, np.ndarray], idx: int
+) -> Tuple[np.ndarray, np.ndarray]:
+    """Frame ``idx`` as (box bounds (3, 2), rows (N, 18)), like
+    ``read_cgdna_frame`` on the .lammpstrj (float32 precision)."""
+    data = np.hstack([
+        archive["id"][:, None], archive["type"][:, None],
+        archive["x"][idx], archive["image"][idx], archive["v"][idx],
+        archive["quat"][idx], archive["angmom"][idx],
+    ]).astype(np.float64)
+    return archive["box_bounds"][idx].copy(), data
+
+
+def load_path_npz(
+    path_dir: Union[str, Path], allow_missing: bool = False
+) -> Dict[str, np.ndarray]:
+    """Collect the archived frames of a stored path in traj.txt order.
+
+    Args:
+        path_dir: The path folder in the load directory (with traj.txt and
+            accepted/).
+        allow_missing: If False, a missing archive file raises an error;
+            if True, the rows of such segments are left out.
+
+    Returns:
+        One entry per traj.txt row (row i is path step ``step[i]`` and the
+        same row of order.txt): ``step``, ``vel`` (the traj.txt velocity
+        flag, -1 = reversed), ``timestep``, ``box_bounds``, ``x``,
+        ``image``, ``v``, ``quat`` and ``angmom``, exactly as stored for that
+        frame of the segment (velocities are not flipped).
+    """
+    path_dir = Path(path_dir)
+    archives: Dict[str, Any] = {}
+    keys = ("timestep", "box_bounds", "x", "image", "v", "quat", "angmom")
+    out: Dict[str, List[Any]] = {key: [] for key in ("step", "vel") + keys}
+    with open(path_dir / "traj.txt", encoding="utf-8") as fin:
+        for line in fin:
+            if line.startswith("#") or not line.strip():
+                continue
+            step, fname, idx, vel = line.split()[:4]
+            fname = os.path.basename(fname)
+            if fname not in archives:
+                npz_file = path_dir / "accepted" / (
+                    os.path.splitext(fname)[0] + ".npz")
+                if npz_file.is_file():
+                    archives[fname] = read_npz_archive(npz_file)
+                elif allow_missing:
+                    archives[fname] = None
+                else:
+                    raise FileNotFoundError(f"No archive {npz_file}")
+            arc = archives[fname]
+            if arc is None:
+                continue
+            out["step"].append(int(step))
+            out["vel"].append(int(vel))
+            for key in keys:
+                out[key].append(arc[key][int(idx)])
+    return {key: np.array(val) for key, val in out.items()}
 
 
 class LAMMPSCGDNAEngine(EngineBase):
@@ -268,6 +485,7 @@ class LAMMPSCGDNAEngine(EngineBase):
         temperature: float,
         exe_path: Union[str, Path, None] = None,
         sleep: float = 0.1,
+        keep_traj_fnames: Union[List[str], Tuple[str, ...]] = (),
     ):
         """Set up the engine.
 
@@ -279,6 +497,10 @@ class LAMMPSCGDNAEngine(EngineBase):
             temperature: Temperature in LAMMPS lj units (kT).
             exe_path: Directory relative paths refer to (default: cwd).
             sleep: Seconds between reads of the running dump.
+            keep_traj_fnames: ``keep_traj_fnames`` of [output], passed on by
+                the engine factory. If it contains ".npz", a compact
+                ``<segment>.npz`` copy is written next to every trajectory
+                (see the module docstring).
         """
         super().__init__("LAMMPS CG-DNA engine", timestep, subcycles)
         self.name = "lammps_cgdna"
@@ -308,6 +530,20 @@ class LAMMPSCGDNAEngine(EngineBase):
         self.temperature = temperature
         self.kt = temperature
         self._beta = 1.0 / temperature
+        # write archives only if infretis keeps them with the stored paths;
+        # otherwise clean_up would delete them again
+        self.npz_archive = ".npz" in keep_traj_fnames
+        if self.npz_archive:
+            logger.info("Writing a .npz copy of every trajectory")
+
+    def new_npz_writer(
+        self, spool: Union[str, Path, None] = None
+    ) -> Union[CGDNANpzWriter, None]:
+        """Return an empty archive writer if archiving is on, else None.
+
+        ``spool``: file name prefix for the frames while the segment runs
+        (see CGDNANpzWriter); None keeps them in memory."""
+        return CGDNANpzWriter(spool) if self.npz_archive else None
 
     def _check_mass_override(self) -> None:
         """Masses must come from the data file (density), not `set`."""
@@ -475,11 +711,21 @@ class LAMMPSCGDNAEngine(EngineBase):
             )
             try:
                 reader = CGDNAFrameReader(traj_file, self.n_atoms)
+                # frames go to spool files in the worker directory, not
+                # into memory (removed by archive.write/discard)
+                archive = self.new_npz_writer(
+                    spool=os.path.join(self.exe_dir, f"{name}.npzspool"))
                 step_nr = 0
                 ekin = []
                 while not stop:
                     finished = exe.poll() is not None
                     for frame_bounds, frame in reader.read_new():
+                        if archive is not None:
+                            # every frame of the dump, also after the path end
+                            archive.add(reader.timesteps[len(archive)],
+                                        frame_bounds, frame)
+                        if stop:
+                            continue  # path ended: frame only archived
                         pos, vel, box = self._frame_state(frame_bounds, frame)
                         ekin.append(self._ekin(frame))
                         order = self.calculate_order(
@@ -493,9 +739,7 @@ class LAMMPSCGDNAEngine(EngineBase):
                             path, self.snapshot_to_system(system, snapshot),
                             left, right)
                         step_nr += 1
-                        if stop:
-                            break
-                    if finished:
+                    if finished or stop:
                         break
                     sleep(self.sleep)
                 if stop and exe.poll() is None:
@@ -507,12 +751,23 @@ class LAMMPSCGDNAEngine(EngineBase):
                     os.killpg(os.getpgid(exe.pid), signal.SIGKILL)
                     exe.wait()
         if return_code != 0 and not killed:
+            if archive is not None:
+                archive.discard()
             msg = (f"LAMMPS failed with return code {return_code}.\n"
                    f"Command: {' '.join(cmd)}\nSee {out_name}")
             logger.error(msg)
             raise RuntimeError(msg)
         if not stop:
             status, success = "LAMMPS ended before path end", False
+        if archive is not None:
+            # the frames LAMMPS wrote before it was stopped (a partly
+            # written last frame is skipped, as by the reader above)
+            for frame_bounds, frame in reader.read_new():
+                archive.add(reader.timesteps[len(archive)], frame_bounds,
+                            frame)
+            # same base name as the trajectory, so infretis moves it along
+            # (keep_traj_fnames) and the frame numbers match traj.txt
+            archive.write(os.path.join(self.exe_dir, f"{name}.npz"))
 
         # potential energy from the log; kinetic energy (translational +
         # rotational, which LAMMPS' ke/etotal leave out) from the frames
