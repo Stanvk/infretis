@@ -25,6 +25,12 @@ if TYPE_CHECKING:  # pragma: no cover
 logger = logging.getLogger(__name__)
 logger.addHandler(logging.NullHandler())
 
+# pos/vel of a path frame from an external engine, which keeps only a
+# reference to the frame on disk. One shared empty array instead of two new
+# ones per frame (about 220 bytes per frame); it has no elements, so nothing
+# can be written into it.
+NO_COORDINATES = np.zeros(0)
+
 
 class EngineBase(metaclass=ABCMeta):
     """Abstract base class for engines.
@@ -368,8 +374,8 @@ class EngineBase(metaclass=ABCMeta):
         system_copy = system.copy()
         system_copy.order = snapshot.get("order", [-float("nan")])
         # # particles = system_copy.particles
-        system_copy.pos = snapshot.get("pos", np.zeros(0))
-        system_copy.vel = snapshot.get("vel", np.zeros(0))
+        system_copy.pos = snapshot.get("pos", NO_COORDINATES)
+        system_copy.vel = snapshot.get("vel", NO_COORDINATES)
         system_copy.vpot = snapshot.get("vpot", None)
         system_copy.ekin = snapshot.get("ekin", None)
         for external in ("config", "vel_rev"):

@@ -403,9 +403,15 @@ def load_path(pdir: str) -> Path:
         # Just get the first trajectory:
         traj = next(trajfile.load())
 
-        # Update trajectory to use full path names:
+        # Update trajectory to use full path names. A path has few files
+        # but many frames: build each full name once and let all frames of
+        # a file share that string.
+        full_names: Dict[str, str] = {}
         for i, snapshot in enumerate(traj["data"]):
-            config = os.path.join(pdir, "accepted", snapshot[1])
+            config = full_names.get(snapshot[1])
+            if config is None:
+                config = os.path.join(pdir, "accepted", snapshot[1])
+                full_names[snapshot[1]] = config
             traj["data"][i][1] = config
             reverse = int(snapshot[3]) == -1
             idx = int(snapshot[2])
@@ -420,8 +426,12 @@ def load_path(pdir: str) -> Path:
         orderdata = next(orderfile.load())["data"][:, 1:]
 
     path = Path()
+    # frames are copies of one System, as the engines make them
+    # (snapshot_to_system): they share its empty pos/vel, box and
+    # temperature instead of new ones per frame
+    template = System()
     for snapshot, order in zip(traj["data"], orderdata):
-        frame = System()
+        frame = template.copy()
         frame.order = order
         frame.config = (snapshot[1], snapshot[2])
         frame.vel_rev = snapshot[3]

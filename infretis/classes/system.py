@@ -17,7 +17,25 @@ class System:
 
     The system is intended for sharing the current configuration (of a
     frame in a path) between different methods.
+
+    Every frame of every path is one System object, so long paths hold
+    hundreds of thousands of them. ``__slots__`` (no per-object
+    ``__dict__``) keeps each one small; the attributes are fixed.
     """
+
+    __slots__ = (
+        "config",
+        "order",
+        "pos",
+        "vel",
+        "vel_rev",
+        "ekin",
+        "vpot",
+        "etot",
+        "temp",
+        "box",
+        "temperature",
+    )
 
     def __init__(self) -> None:
         """Initiate class."""
