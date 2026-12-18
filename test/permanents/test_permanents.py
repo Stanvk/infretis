@@ -102,9 +102,38 @@ def test_matrix2():
     assert permanent == PERMANENT2
 
 
+def _exact_p_matrix(w_matrix):
+    """Exact P matrix of an integer-valued W matrix (rational arithmetic)."""
+    from fractions import Fraction
+
+    def perm(mat):
+        partial = {0: 1}
+        for row in mat:
+            new = {}
+            for used, val in partial.items():
+                for col, w in enumerate(row):
+                    if w and not used >> col & 1:
+                        key = used | 1 << col
+                        new[key] = new.get(key, 0) + val * w
+            partial = new
+        return partial.get((1 << len(mat)) - 1, 0)
+
+    w_int = w_matrix.astype(int).tolist()
+    n = len(w_int)
+    total = perm(w_int)
+    out = np.zeros((n, n))
+    for i in range(n):
+        for j in range(n):
+            if w_int[i][j]:
+                minor = [[w_int[r][c] for c in range(n) if c != j]
+                         for r in range(n) if r != i]
+                out[i, j] = float(Fraction(w_int[i][j] * perm(minor), total))
+    return out
+
+
 def test_matrix3(caplog):
-    """This w matrix technically give negative number in the p matrix.
-     But we check here that no zeros are present.
+    """Glynn's formula gives negative entries in the P matrix for this
+    W matrix (and even a negative permanent). permanent_prob must not.
 
     """
     import logging
@@ -119,16 +148,60 @@ def test_matrix3(caplog):
     )
     locks = np.zeros(W_MATRIX3.shape[0])
     with caplog.at_level(logging.INFO):
-        # this versions makes negative numbers zero
         p_matrix1 = state.inf_retis(W_MATRIX3, locks)
 
     p_matrix2 = state.permanent_prob(W_MATRIX3)
     assert np.sum(np.abs(p_matrix1-p_matrix2)) < 10**(-5)
     assert np.sum(p_matrix1<0) == 0
-    assert np.sum(p_matrix2<0) > 1
-    assert np.abs(p_matrix2[p_matrix2<0])[0] < 10**(-10)
-    assert "errors in the P-matrix," in caplog.text
+    assert np.sum(p_matrix2<0) == 0
+    assert "errors in the P-matrix," not in caplog.text
+    exact = _exact_p_matrix(W_MATRIX3)
+    assert np.allclose(p_matrix2.astype(float), exact, rtol=1e-12, atol=1e-15)
 
+    # Glynn's formula suffers catastrophic cancellation on this matrix
     permanent = state.fast_glynn_perm(W_MATRIX3)
     assert pytest.approx(permanent) == PERMANENT3
+
+
+# W block from a wire-fencing oxDNA run where Glynn-based permanent_prob
+# lost ~5 digits (row sums off by ~1e-5) and tripped the assert in inf_retis
+W_MATRIX4 = np.array([
+    [2, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1866, 1818, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0],
+    [1165, 1142, 17, 2, 0, 0, 0, 0, 0, 0, 0, 0],
+    [2240, 2210, 1113, 22, 1, 0, 0, 0, 0, 0, 0, 0],
+    [8124, 8058, 1807, 1620, 1603, 24, 1, 0, 0, 0, 0, 0],
+    [1887, 1875, 1192, 37, 13, 6, 1, 0, 0, 0, 0, 0],
+    [3380, 3366, 2038, 1137, 1106, 55, 26, 10, 3, 1, 0, 0],
+    [1829, 1821, 1819, 200, 120, 81, 41, 14, 5, 1, 0, 0],
+    [937, 932, 921, 130, 94, 78, 51, 17, 3, 1, 0, 0],
+    [4873, 4851, 3754, 2946, 2781, 2638, 2597, 107, 34, 12, 3, 0],
+    [13599, 13576, 13560, 12973, 12877, 11322, 11145, 8780, 8749, 6474,
+     6222, 648],
+    [11521, 11488, 6431, 4744, 4653, 4630, 4602, 2918, 2831, 1323, 1094,
+     57],
+], dtype=np.float64)
+
+
+def test_matrix4_ill_conditioned():
+    """permanent_prob stays exact for wide-ranging wire-fencing weights."""
+    state = REPEX_state(
+        {
+            "current": {"size": 1, "cstep": 0},
+            "runner": {"workers": 1},
+            "simulation": {"seed": 0, "steps":10,
+                           "zeroswap": 0.5, "pick_scheme": 0},
+        }
+    )
+    p_matrix = state.permanent_prob(W_MATRIX4)
+    assert np.sum(p_matrix < 0) == 0
+    assert np.allclose(np.sum(p_matrix, axis=1), 1, rtol=0, atol=1e-14)
+    assert np.allclose(np.sum(p_matrix, axis=0), 1, rtol=0, atol=1e-14)
+    exact = _exact_p_matrix(W_MATRIX4)
+    assert np.allclose(p_matrix.astype(float), exact, rtol=1e-12, atol=1e-15)
+
+    # full inf_retis path (this block is passed to permanent_prob)
+    locks = np.zeros(W_MATRIX4.shape[0])
+    p_full = state.inf_retis(W_MATRIX4, locks)
+    assert np.allclose(p_full.astype(float), exact, rtol=1e-12, atol=1e-15)
 

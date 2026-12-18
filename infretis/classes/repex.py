@@ -651,27 +651,58 @@ class REPEX_state:
         return out_mat
 
     def permanent_prob(self, arr):
-        """P matrix calculation for specific W matrix."""
-        out = np.zeros(shape=arr.shape, dtype="longdouble")
-        # Don't overwrite input arr
-        scaled_arr = arr.copy()
-        n = len(scaled_arr)
-        # Rescaling the W-matrix avoids numerical instabilites when the
-        # matrix is large and contains large weights from
-        # high-acceptance moves
+        """P matrix calculation for specific W matrix.
+
+        P_ij = W_ij * perm(W without row i and column j) / perm(W).
+
+        The permanents are obtained with a forward/backward dynamic
+        program over subsets of columns. Unlike Glynn's or Ryser's
+        formula it only sums products of non-negative numbers, so there
+        is no catastrophic cancellation: the result is accurate to
+        machine precision, never negative, and rows/columns sum to one.
+        Cost is O(n^2 2^n) elementary operations (vectorized).
+        """
+        n = len(arr)
+        # Rescaling rows leaves P unchanged and keeps products in range
+        scaled = np.array(arr, dtype="longdouble")
+        scaled /= np.max(scaled, axis=1, keepdims=True)
+
+        full = (1 << n) - 1
+        masks = np.arange(1 << n)
+        popcount = np.zeros(1 << n, dtype=np.int64)
+        for c in range(n):
+            popcount += (masks >> c) & 1
+        layers = [masks[popcount == k] for k in range(n + 1)]
+
+        # fwd[S]: sum over assignments of rows 0..|S|-1 onto columns S
+        # bwd[T]: sum over assignments of rows n-|T|..n-1 onto columns T
+        fwd = np.zeros(1 << n, dtype="longdouble")
+        bwd = np.zeros(1 << n, dtype="longdouble")
+        fwd[0] = bwd[0] = 1
+        for k in range(1, n + 1):
+            layer = layers[k]
+            for c in range(n):
+                bit = 1 << c
+                sel = layer[(layer & bit) != 0]
+                if scaled[k - 1, c] != 0:
+                    fwd[sel] += fwd[sel ^ bit] * scaled[k - 1, c]
+                if scaled[n - k, c] != 0:
+                    bwd[sel] += bwd[sel ^ bit] * scaled[n - k, c]
+
+        # Rows 0..i-1 fill S (j not in S), row i takes column j and
+        # rows i+1..n-1 fill the remaining columns.
+        out = np.zeros(shape=(n, n), dtype="longdouble")
         for i in range(n):
-            scaled_arr[i, :] /= np.max(scaled_arr[i, :])
-        for i in range(n):
-            rows = [r for r in range(n) if r != i]
-            sub_arr = scaled_arr[rows, :]
+            layer = layers[i]
             for j in range(n):
-                if scaled_arr[i][j] == 0:
+                if scaled[i, j] == 0:
                     continue
-                columns = [r for r in range(n) if r != j]
-                M = sub_arr[:, columns]
-                f = self.fast_glynn_perm(M)
-                out[i][j] = f * scaled_arr[i][j]
-        return out / max(np.sum(out, axis=1))
+                bit = 1 << j
+                sel = layer[(layer & bit) == 0]
+                out[i, j] = scaled[i, j] * np.sum(
+                    fwd[sel] * bwd[full ^ sel ^ bit]
+                )
+        return out / fwd[full]
 
     def random_prob(self, arr, n=10_000):
         """P matrix calculation for specific W matrix."""
