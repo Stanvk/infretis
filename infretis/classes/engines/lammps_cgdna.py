@@ -46,6 +46,11 @@ Compact .npz archive (on when ".npz" is in ``keep_traj_fnames`` of [output]):
     While a segment runs, its frames are appended to spool files
     ``<segment>.npzspool.<array>`` in the worker directory, not kept in
     memory; writing the archive removes them (CGDNANpzWriter).
+    With ``write_npz_velocities = false`` in [engine] the archive leaves out
+    the translational velocities (``v``) and angular momenta (``angmom``),
+    about half of its size; it then has format NPZ_FORMAT_NO_VEL. The
+    .lammpstrj keeps them, as shooting and zero swaps continue from its
+    frames. The readers below accept both kinds of archive.
 """
 
 from __future__ import annotations
@@ -281,6 +286,9 @@ class CGDNAFrameReader:
 
 
 NPZ_FORMAT = "infretis-lammps_cgdna-npz-2"
+# the same archive without the velocity arrays (write_npz_velocities = false)
+NPZ_FORMAT_NO_VEL = "infretis-lammps_cgdna-npz-3"
+NPZ_FORMATS = (NPZ_FORMAT, NPZ_FORMAT_NO_VEL)
 
 
 # per-atom arrays of the archive: name, dtype, columns of the dump rows
@@ -291,6 +299,10 @@ NPZ_ATOM_ARRAYS = (
     ("quat", np.float32, slice(11, 15)),
     ("angmom", np.float32, slice(15, 18)),
 )
+# translational velocities and angular momenta: left out of the archive with
+# write_npz_velocities = false (the .lammpstrj keeps them)
+NPZ_VELOCITY_ARRAYS = ("v", "angmom")
+NPZ_VELOCITY_COLUMNS = ("vx", "vy", "vz", "angmomx", "angmomy", "angmomz")
 
 
 class CGDNANpzWriter:
@@ -309,10 +321,23 @@ class CGDNANpzWriter:
     archive, from the spool files through memory maps, so a segment of any
     length needs only a few MB of memory. ``write`` and ``discard`` remove
     the spool files.
+
+    With ``write_velocities=False`` the translational velocities (``v``)
+    and angular momenta (``angmom``) are left out; the archive then has
+    format ``NPZ_FORMAT_NO_VEL`` and its ``columns`` lack those columns.
     """
 
-    def __init__(self, spool: Union[str, Path, None] = None):
+    def __init__(
+        self,
+        spool: Union[str, Path, None] = None,
+        write_velocities: bool = True,
+    ):
         """Start without frames."""
+        self.write_velocities = bool(write_velocities)
+        self._atom_arrays = tuple(
+            item for item in NPZ_ATOM_ARRAYS
+            if self.write_velocities or item[0] not in NPZ_VELOCITY_ARRAYS
+        )
         self._spool = None if spool is None else str(spool)
         self._n = 0
         self._ids = None
@@ -337,7 +362,7 @@ class CGDNANpzWriter:
             self._ids = ids
             self._bounds_shape = bounds.shape
             for key in ("timestep", "box_bounds",
-                        *(k for k, _, _ in NPZ_ATOM_ARRAYS)):
+                        *(k for k, _, _ in self._atom_arrays)):
                 self._sinks[key] = self._open(key)
         elif not np.array_equal(ids, self._ids):
             raise ValueError("Atom ids or types differ between frames")
@@ -346,7 +371,7 @@ class CGDNANpzWriter:
         sinks = self._sinks
         sinks["timestep"].write(np.int64(timestep).tobytes())
         sinks["box_bounds"].write(bounds.tobytes())
-        for key, dtype, cols in NPZ_ATOM_ARRAYS:
+        for key, dtype, cols in self._atom_arrays:
             sinks[key].write(data[:, cols].astype(dtype).tobytes())
         self._n += 1
 
@@ -365,17 +390,23 @@ class CGDNANpzWriter:
             self.discard()
             return False
         n, n_atoms = self._n, len(self._ids)
+        if self.write_velocities:
+            fmt, columns = NPZ_FORMAT, DUMP_COLUMNS
+        else:
+            fmt = NPZ_FORMAT_NO_VEL
+            columns = " ".join(c for c in DUMP_COLUMNS.split()
+                               if c not in NPZ_VELOCITY_COLUMNS)
         try:
             arrays = {
-                "format": np.array(NPZ_FORMAT),
-                "columns": np.array(DUMP_COLUMNS),
+                "format": np.array(fmt),
+                "columns": np.array(columns),
                 "timestep": self._array("timestep", np.int64, (n,)),
                 "box_bounds": self._array("box_bounds", np.float64,
                                           (n, *self._bounds_shape)),
                 "id": self._ids[:, 0],
                 "type": self._ids[:, 1],
             }
-            for key, dtype, cols in NPZ_ATOM_ARRAYS:
+            for key, dtype, cols in self._atom_arrays:
                 width = cols.stop - cols.start
                 arrays[key] = self._array(key, dtype, (n, n_atoms, width))
             # write under another name first: an interrupted write must not
@@ -405,11 +436,13 @@ class CGDNANpzWriter:
 
 
 def read_npz_archive(filename: Union[str, Path]) -> Dict[str, np.ndarray]:
-    """Read a segment archive written by ``CGDNANpzWriter``."""
+    """Read a segment archive written by ``CGDNANpzWriter`` (with or
+    without the velocity arrays ``v`` and ``angmom``)."""
     with np.load(filename, allow_pickle=False) as npz:
         out = {key: npz[key] for key in npz.files}
-    if str(out.get("format")) != NPZ_FORMAT:
-        raise ValueError(f"{filename} is not a {NPZ_FORMAT} archive")
+    if str(out.get("format")) not in NPZ_FORMATS:
+        raise ValueError(
+            f"{filename} is not a {' or '.join(NPZ_FORMATS)} archive")
     return out
 
 
@@ -417,11 +450,22 @@ def npz_frame(
     archive: Dict[str, np.ndarray], idx: int
 ) -> Tuple[np.ndarray, np.ndarray]:
     """Frame ``idx`` as (box bounds (3, 2), rows (N, 18)), like
-    ``read_cgdna_frame`` on the .lammpstrj (float32 precision)."""
+    ``read_cgdna_frame`` on the .lammpstrj (float32 precision).
+
+    For an archive without velocities (written with
+    ``write_npz_velocities = false``) the velocity and angular momentum
+    columns are NaN."""
+    n_atoms = len(archive["id"])
+
+    def vel(key):
+        if key in archive:
+            return archive[key][idx]
+        return np.full((n_atoms, 3), np.nan)
+
     data = np.hstack([
         archive["id"][:, None], archive["type"][:, None],
-        archive["x"][idx], archive["image"][idx], archive["v"][idx],
-        archive["quat"][idx], archive["angmom"][idx],
+        archive["x"][idx], archive["image"][idx], vel("v"),
+        archive["quat"][idx], vel("angmom"),
     ]).astype(np.float64)
     return archive["box_bounds"][idx].copy(), data
 
@@ -442,12 +486,15 @@ def load_path_npz(
         same row of order.txt): ``step``, ``vel`` (the traj.txt velocity
         flag, -1 = reversed), ``timestep``, ``box_bounds``, ``x``,
         ``image``, ``v``, ``quat`` and ``angmom``, exactly as stored for that
-        frame of the segment (velocities are not flipped).
+        frame of the segment (velocities are not flipped). ``v`` and
+        ``angmom`` are left out unless every archive of the path has them
+        (archives written with ``write_npz_velocities = false`` do not).
     """
     path_dir = Path(path_dir)
     archives: Dict[str, Any] = {}
     keys = ("timestep", "box_bounds", "x", "image", "v", "quat", "angmom")
     out: Dict[str, List[Any]] = {key: [] for key in ("step", "vel") + keys}
+    with_velocities = True
     with open(path_dir / "traj.txt", encoding="utf-8") as fin:
         for line in fin:
             if line.startswith("#") or not line.strip():
@@ -468,8 +515,14 @@ def load_path_npz(
                 continue
             out["step"].append(int(step))
             out["vel"].append(int(vel))
+            with_velocities = with_velocities and all(
+                key in arc for key in NPZ_VELOCITY_ARRAYS)
             for key in keys:
-                out[key].append(arc[key][int(idx)])
+                if key in arc:
+                    out[key].append(arc[key][int(idx)])
+    if not with_velocities:
+        for key in NPZ_VELOCITY_ARRAYS:
+            del out[key]
     return {key: np.array(val) for key, val in out.items()}
 
 
@@ -486,6 +539,7 @@ class LAMMPSCGDNAEngine(EngineBase):
         exe_path: Union[str, Path, None] = None,
         sleep: float = 0.1,
         keep_traj_fnames: Union[List[str], Tuple[str, ...]] = (),
+        write_npz_velocities: bool = True,
     ):
         """Set up the engine.
 
@@ -501,6 +555,10 @@ class LAMMPSCGDNAEngine(EngineBase):
                 the engine factory. If it contains ".npz", a compact
                 ``<segment>.npz`` copy is written next to every trajectory
                 (see the module docstring).
+            write_npz_velocities: ``write_npz_velocities`` of [engine]. If
+                False, the .npz archive leaves out the translational
+                velocities and angular momenta (about half of its size);
+                the .lammpstrj keeps them. Default True.
         """
         super().__init__("LAMMPS CG-DNA engine", timestep, subcycles)
         self.name = "lammps_cgdna"
@@ -533,8 +591,16 @@ class LAMMPSCGDNAEngine(EngineBase):
         # write archives only if infretis keeps them with the stored paths;
         # otherwise clean_up would delete them again
         self.npz_archive = ".npz" in keep_traj_fnames
+        if not isinstance(write_npz_velocities, bool):
+            raise TypeError(
+                "write_npz_velocities must be true or false, not "
+                f"{write_npz_velocities!r}")
+        self.write_npz_velocities = write_npz_velocities
         if self.npz_archive:
-            logger.info("Writing a .npz copy of every trajectory")
+            logger.info(
+                "Writing a .npz copy of every trajectory (%s)",
+                "with velocities" if write_npz_velocities
+                else "without velocities and angular momenta")
 
     def new_npz_writer(
         self, spool: Union[str, Path, None] = None
@@ -543,7 +609,10 @@ class LAMMPSCGDNAEngine(EngineBase):
 
         ``spool``: file name prefix for the frames while the segment runs
         (see CGDNANpzWriter); None keeps them in memory."""
-        return CGDNANpzWriter(spool) if self.npz_archive else None
+        if not self.npz_archive:
+            return None
+        return CGDNANpzWriter(
+            spool, write_velocities=self.write_npz_velocities)
 
     def _check_mass_override(self) -> None:
         """Masses must come from the data file (density), not `set`."""

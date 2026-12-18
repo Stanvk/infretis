@@ -11,6 +11,7 @@ from infretis.classes.engines.lammps_cgdna import (
     DUMP_COLUMNS,
     MANDATORY,
     NPZ_FORMAT,
+    NPZ_FORMAT_NO_VEL,
     CGDNAFrameReader,
     CGDNANpzWriter,
     LAMMPSCGDNAEngine,
@@ -55,22 +56,31 @@ def write_dump(filename, n_frames, seed):
     return reader.read_new(), reader.timesteps
 
 
-def write_archive(dump, npz, n_frames, seed):
+def write_archive(dump, npz, n_frames, seed, write_velocities=True):
     """A dump and its archive, as the engine writes them."""
     frames, steps = write_dump(dump, n_frames, seed)
-    writer = CGDNANpzWriter()
+    writer = CGDNANpzWriter(write_velocities=write_velocities)
     for step, (bounds, data) in zip(steps, frames):
         writer.add(step, bounds, data)
     assert writer.write(npz)
     return frames
 
 
-def assert_same_frame(bounds_a, data_a, bounds_b, data_b):
-    """Same frame: exact ids, types, images and box; floats to float32."""
+VEL_COLS = [8, 9, 10, 15, 16, 17]  # vx vy vz angmomx angmomy angmomz
+
+
+def assert_same_frame(bounds_a, data_a, bounds_b, data_b, velocities=True):
+    """Same frame: exact ids, types, images and box; floats to float32.
+    velocities=False: frame a is from an archive without velocities, whose
+    velocity and angular momentum columns must be NaN."""
     np.testing.assert_array_equal(bounds_a, bounds_b)
     np.testing.assert_array_equal(data_a[:, [0, 1, 5, 6, 7]],
                                   data_b[:, [0, 1, 5, 6, 7]])
-    float_cols = [2, 3, 4, *range(8, 18)]
+    float_cols = [2, 3, 4, 11, 12, 13, 14]
+    if velocities:
+        float_cols += VEL_COLS
+    else:
+        assert np.isnan(data_a[:, VEL_COLS]).all()
     np.testing.assert_allclose(data_a[:, float_cols], data_b[:, float_cols],
                                rtol=1e-6, atol=1e-6)
 
@@ -90,6 +100,54 @@ def test_npz_same_data_as_dump(tmp_path):
         assert_same_frame(*npz_frame(arc, k),
                           *read_cgdna_frame(dump, k, N_ATOMS))
     assert not (tmp_path / "seg.npz.part").exists()
+
+
+def test_npz_without_velocities(tmp_path):
+    """write_velocities=False: no v and angmom, its own format and columns;
+    every other array is identical to that of the full archive, and the
+    other columns of every frame equal the dump."""
+    dump, npz = tmp_path / "seg.lammpstrj", tmp_path / "seg.npz"
+    write_archive(dump, npz, 6, seed=1, write_velocities=False)
+    write_archive(tmp_path / "full.lammpstrj", tmp_path / "full.npz", 6,
+                  seed=1)
+    arc, full = read_npz_archive(npz), read_npz_archive(tmp_path / "full.npz")
+    assert str(arc["format"]) == NPZ_FORMAT_NO_VEL
+    assert str(arc["columns"]) == (
+        "id type x y z ix iy iz c_q[1] c_q[2] c_q[3] c_q[4]")
+    assert "v" not in arc and "angmom" not in arc
+    assert set(full) - set(arc) == {"v", "angmom"}
+    for key in arc:
+        if key not in ("format", "columns"):
+            assert arc[key].dtype == full[key].dtype, key
+            np.testing.assert_array_equal(arc[key], full[key])
+    for k in range(6):
+        assert_same_frame(*npz_frame(arc, k),
+                          *read_cgdna_frame(dump, k, N_ATOMS),
+                          velocities=False)
+    assert npz.stat().st_size < (tmp_path / "full.npz").stat().st_size
+
+
+def test_npz_spool_without_velocities(tmp_path):
+    """Spooled to disk without velocities: no velocity spool files, the
+    same archive as in memory, and no spool file left."""
+    frames, steps = write_dump(tmp_path / "seg.lammpstrj", 5, seed=8)
+    spool = tmp_path / "seg.npzspool"
+    in_memory = CGDNANpzWriter(write_velocities=False)
+    spooled = CGDNANpzWriter(spool, write_velocities=False)
+    for step, (bounds, data) in zip(steps, frames):
+        in_memory.add(step, bounds, data)
+        spooled.add(step, bounds, data)
+    names = sorted(p.name for p in tmp_path.glob("seg.npzspool.*"))
+    assert names == ["seg.npzspool." + k for k in
+                     sorted(["timestep", "box_bounds", "x", "image", "quat"])]
+    assert in_memory.write(tmp_path / "mem.npz")
+    assert spooled.write(tmp_path / "spool.npz")
+    assert not list(tmp_path.glob("seg.npzspool*"))
+    mem, spl = tmp_path / "mem.npz", tmp_path / "spool.npz"
+    with np.load(mem) as a, np.load(spl) as b:
+        assert a.files == b.files
+        for key in a.files:
+            np.testing.assert_array_equal(a[key], b[key])
 
 
 def test_npz_writer_empty_and_bad_input(tmp_path):
@@ -212,6 +270,34 @@ def test_load_path_npz(tmp_path):
     assert out["step"].tolist() == [0, 1, 2, 3, 4]
 
 
+@pytest.mark.parametrize("both", [True, False])
+def test_load_path_npz_without_velocities(tmp_path, both):
+    """Archives without velocities: load_path_npz leaves out v and angmom
+    (also if only one archive of the path lacks them, as for a path that
+    mixes old and new archives); all other entries as with velocities."""
+    accepted = tmp_path / "9" / "accepted"
+    accepted.mkdir(parents=True)
+    write_archive(accepted / "w_1_trajB.lammpstrj", accepted / "w_1_trajB.npz",
+                  4, seed=9, write_velocities=False)
+    write_archive(accepted / "w_2_trajF.lammpstrj", accepted / "w_2_trajF.npz",
+                  4, seed=10, write_velocities=not both)
+    rows = [(s, "w_1_trajB.lammpstrj", 3 - s, -1) for s in range(4)]
+    rows += [(3 + k, "w_2_trajF.lammpstrj", k, 1) for k in range(1, 4)]
+    with open(tmp_path / "9" / "traj.txt", "w", encoding="utf-8") as fout:
+        for step, fname, idx, vel in rows:
+            fout.write(f"{step} {fname} {idx} {vel}\n")
+    out = load_path_npz(tmp_path / "9")
+    assert "v" not in out and "angmom" not in out
+    assert out["step"].tolist() == [r[0] for r in rows]
+    for i, (_, fname, idx, _) in enumerate(rows):
+        bounds, data = read_cgdna_frame(accepted / fname, idx, N_ATOMS)
+        np.testing.assert_array_equal(out["box_bounds"][i], bounds)
+        np.testing.assert_array_equal(out["image"][i], data[:, 5:8])
+        for key, cols in (("x", slice(2, 5)), ("quat", slice(11, 15))):
+            np.testing.assert_allclose(out[key][i], data[:, cols],
+                                       rtol=1e-6, atol=1e-6)
+
+
 @pytest.mark.parametrize("keep", [KEEP_NPZ, [".lammpstrj"]])
 def test_archive_moves_with_stored_path(tmp_path, keep):
     """infretis moves <segment>.npz along with the trajectory of a stored
@@ -271,6 +357,13 @@ def test_engine_npz_switch(tmp_path):
     assert engine.new_npz_writer() is None
     engine = LAMMPSCGDNAEngine(**args, keep_traj_fnames=KEEP_NPZ)
     assert isinstance(engine.new_npz_writer(), CGDNANpzWriter)
+    assert engine.new_npz_writer().write_velocities is True  # default
+    engine = LAMMPSCGDNAEngine(**args, keep_traj_fnames=KEEP_NPZ,
+                               write_npz_velocities=False)
+    assert engine.new_npz_writer().write_velocities is False
+    with pytest.raises(TypeError, match="true or false"):
+        LAMMPSCGDNAEngine(**args, keep_traj_fnames=KEEP_NPZ,
+                          write_npz_velocities="false")
 
 
 @pytest.mark.parametrize("keep, expected", [
@@ -291,6 +384,27 @@ def test_factory_passes_keep_traj_fnames(tmp_path, keep, expected):
     engine = create_engine(config)
     assert engine.npz_archive is expected
     assert "keep_traj_fnames" not in config["engine"]  # input not modified
+
+
+@pytest.mark.parametrize("setting, expected", [
+    (None, True), (True, True), (False, False)])
+def test_factory_passes_write_npz_velocities(tmp_path, setting, expected):
+    """write_npz_velocities of [engine] in infretis.toml reaches the engine
+    and its archive writer (default: with velocities)."""
+    pytest.importorskip("ase")  # the factory imports all engines
+    from infretis.classes.engines.factory import create_engine
+
+    write_minimal_input(tmp_path / "inp")
+    config = {"engine": {"class": "lammps_cgdna", "lmp": "lmp",
+                         "input_path": str(tmp_path / "inp"),
+                         "timestep": 0.003, "subcycles": 10,
+                         "temperature": 0.1},
+              "output": {"keep_traj_fnames": KEEP_NPZ}}
+    if setting is not None:
+        config["engine"]["write_npz_velocities"] = setting
+    engine = create_engine(config)
+    assert engine.write_npz_velocities is expected
+    assert engine.new_npz_writer().write_velocities is expected
 
 
 class FirstX:
@@ -315,8 +429,9 @@ LMP = os.environ.get("INFRETIS_TEST_LMP", "")
     not (LMP and shutil.which(LMP.split()[0])),
     reason="set INFRETIS_TEST_LMP to a LAMMPS binary with CG-DNA (oxDNA2)",
 )
+@pytest.mark.parametrize("velocities", [True, False])
 @pytest.mark.parametrize("case", ["max_length", "crossing"])
-def test_propagate_writes_npz(tmp_path, case):
+def test_propagate_writes_npz(tmp_path, case, velocities):
     """A real LAMMPS propagation: the archive holds every complete frame of
     the dump, and the path frames (and their order parameter) map onto the
     archive frames with the same index.
@@ -331,7 +446,8 @@ def test_propagate_writes_npz(tmp_path, case):
     exe.mkdir()
     engine = LAMMPSCGDNAEngine(
         lmp=LMP, input_path=str(inp), timestep=0.003, subcycles=100,
-        temperature=0.0993833, sleep=0.2, keep_traj_fnames=KEEP_NPZ)
+        temperature=0.0993833, sleep=0.2, keep_traj_fnames=KEEP_NPZ,
+        write_npz_velocities=velocities)
     engine.order_function = FirstX()
     engine.rgen = np.random.default_rng(7)
     engine.set_mdrun({"exe_dir": str(exe)})
@@ -353,13 +469,19 @@ def test_propagate_writes_npz(tmp_path, case):
         assert success and "Crossed" in status
     dump = exe / "000_1_1_trajF.lammpstrj"
     arc = read_npz_archive(exe / "000_1_1_trajF.npz")
+    assert str(arc["format"]) == (NPZ_FORMAT if velocities
+                                  else NPZ_FORMAT_NO_VEL)
+    assert ("v" in arc) is velocities and ("angmom" in arc) is velocities
     all_frames = CGDNAFrameReader(str(dump), engine.n_atoms)
     n_dump = len(all_frames.read_new())
     assert len(arc["timestep"]) == n_dump >= path.length
     assert arc["timestep"].tolist() == all_frames.timesteps
     for k in range(n_dump):
         assert_same_frame(*npz_frame(arc, k),
-                          *read_cgdna_frame(dump, k, engine.n_atoms))
+                          *read_cgdna_frame(dump, k, engine.n_atoms),
+                          velocities=velocities)
+    # the dump keeps the velocities either way
+    assert not np.isnan(read_cgdna_frame(dump, 0, engine.n_atoms)[1]).any()
     # the engine spools the frames to disk; the spool files are gone
     assert not list(exe.glob("*.npzspool*"))
     for k, point in enumerate(path.phasepoints):
